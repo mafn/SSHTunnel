@@ -96,14 +96,16 @@ cosign verify-attestation \
 
 Verifying `:latest` manually does not guarantee that a later `podman pull :latest` (or `AutoUpdate=registry`) retrieves the same digest. For high-assurance deployments:
 
-1. **Pin Quadlet units by verified digest** (disabling unattended mutable tag pulls):
+1. **Verify with Cosign v3 + `gh attestation verify` first, then pin Quadlet units by verified digest** (omitting `AutoUpdate=registry` so unattended mutable tag pulls cannot bypass verification):
    ```ini
    [Container]
    Image=ghcr.io/mafn/sshtunnel/client@sha256:<verified-index-digest>
-   # Omit AutoUpdate=registry when pinning by digest; update explicitly after verifying new digests.
    ```
-2. **Or enforce Sigstore signatures in Podman (`/etc/containers/policy.json`)**:
-   Configure `sigstoreSigned` rules for `ghcr.io/mafn/sshtunnel` matching Fulcio OIDC issuer `https://token.actions.githubusercontent.com` and the workflow identity above (see Podman's `containers-policy.json(5)` documentation and enable OCI referrer signature lookup in `/etc/containers/registries.d/`).
+   When updating, resolve the candidate digest, run the Cosign v3 and `gh attestation verify` checks above against that exact digest, and only then update the digest in the `.container` unit and restart the service.
+
+> [!NOTE]
+> **Why Podman `/etc/containers/policy.json` (`sigstoreSigned`) is not recommended here:**
+> Current Podman (`containers/image`) `sigstoreSigned` verification expects a Fulcio `subjectEmail` identity and legacy Sigstore attachment tags, whereas this project signs with GitHub Actions OIDC workflow URI identities and Cosign v3 OCI 1.1 Referrer bundles. Use Cosign v3 + `gh attestation verify` followed by digest-pinned deployment instead.
 
 ## Runtime Hardening Notes
 

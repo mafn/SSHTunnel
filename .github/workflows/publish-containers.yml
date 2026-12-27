@@ -70,8 +70,8 @@ jobs:
       - name: Run hardened E2E reverse tunnel tests
         run: bash ./tests/e2e-tunnel.sh
 
-  publish:
-    name: Publish & Attest (${{ matrix.target }})
+  publish-and-verify:
+    name: Stage, Sign & Verify (${{ matrix.target }})
     needs:
       - build-check
       - e2e-test
@@ -242,7 +242,7 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-      - name: Verify signatures and attestations before tag promotion
+      - name: Verify signatures and attestations before promotion
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
           INDEX_DIGEST: ${{ steps.digests.outputs.index }}
@@ -290,30 +290,86 @@ jobs:
               "${IMAGE_NAME}@${arch_digest}" >/dev/null
           done
 
-      - name: Promote verified candidate digest to production tags
+      - name: Record verified promotion metadata
         env:
+          TARGET: ${{ matrix.target }}
           IMAGE_NAME: ${{ steps.image.outputs.name }}
           INDEX_DIGEST: ${{ steps.digests.outputs.index }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
+          mkdir -p promote-meta
+          jq -n \
+            --arg target "$TARGET" \
+            --arg image "$IMAGE_NAME" \
+            --arg digest "$INDEX_DIGEST" \
+            --arg tags "$TAGS" \
+            '{target: $target, image: $image, digest: $digest, tags: ($tags | split("\n") | map(select(length > 0)) | map(split(":") | last))}' \
+            > "promote-meta/${TARGET}.json"
+
+      - name: Upload verified promotion metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promote-${{ matrix.target }}
+          path: promote-meta/${{ matrix.target }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+  promote:
+    name: Promote Verified Images (server + client)
+    needs:
+      - publish-and-verify
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download verified promotion metadata
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: promote-*
+          path: promote-meta
+          merge-multiple: true
+
+      - name: Promote both verified server and client digests to production tags
+        run: |
           set -euo pipefail
-          tag_names=()
-          while IFS= read -r full_ref; do
-            [ -n "$full_ref" ] || continue
-            tag_names+=("${full_ref##*:}")
-          done <<< "$TAGS"
-
-          if [ "${#tag_names[@]}" -eq 0 ]; then
-            echo "ERROR: No target tags resolved from metadata-action" >&2
-            exit 1
-          fi
-
-          oras tag "${IMAGE_NAME}@${INDEX_DIGEST}" "${tag_names[@]}"
-
-          for tag in "${tag_names[@]}"; do
-            resolved=$(oras resolve "${IMAGE_NAME}:${tag}")
-            if [ "$resolved" != "$INDEX_DIGEST" ]; then
-              echo "ERROR: Promoted tag ${IMAGE_NAME}:${tag} resolved to ${resolved}, expected ${INDEX_DIGEST}" >&2
+          for target in server client; do
+            meta="promote-meta/${target}.json"
+            if [ ! -f "$meta" ]; then
+              echo "ERROR: Missing promotion metadata for ${target}" >&2
               exit 1
             fi
+
+            image_name=$(jq -er '.image' "$meta")
+            index_digest=$(jq -er '.digest' "$meta")
+            mapfile -t tag_names < <(jq -er '.tags[]' "$meta")
+
+            if [ "${#tag_names[@]}" -eq 0 ]; then
+              echo "ERROR: No target tags resolved for ${target}" >&2
+              exit 1
+            fi
+
+            oras tag "${image_name}@${index_digest}" "${tag_names[@]}"
+
+            for tag in "${tag_names[@]}"; do
+              resolved=$(oras resolve "${image_name}:${tag}")
+              if [ "$resolved" != "$index_digest" ]; then
+                echo "ERROR: Promoted tag ${image_name}:${tag} resolved to ${resolved}, expected ${index_digest}" >&2
+                exit 1
+              fi
+            done
           done

@@ -121,7 +121,7 @@ sudo tail -f /var/log/nginx/homeassistant_access.log
 - Staged candidate digests scanned by Trivy (`linux/amd64` + `linux/arm64`), signed with Cosign v3 (GitHub OIDC), attested with SLSA provenance + per-architecture SPDX SBOMs, and verified fail-closed before tag promotion
 - Automated digest, SHA, and Alpine `apk` tracking via Renovate (`.github/renovate.json`) + weekly multi-arch Trivy scans
 
-See **[SECURITY.md](SECURITY.md)** for full digest-based Cosign v3 and `gh attestation verify` commands (for both `amd64` and `arm64`) as well as digest-pinned deployment and Podman signature policy configuration.
+See **[SECURITY.md](SECURITY.md)** for full digest-based Cosign v3 and `gh attestation verify` commands (for both `amd64` and `arm64`) as well as digest-pinned Quadlet deployment instructions.
 
 ## Documentation
 

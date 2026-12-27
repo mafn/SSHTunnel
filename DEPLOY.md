@@ -17,12 +17,10 @@
 
 ```bash
 # Setup directories
-sudo mkdir -p /etc/ssh-tunnel/keys
-sudo mkdir -p /srv/containers/ssh-tunnel
+sudo mkdir -p /etc/ssh-tunnel/keys /srv/containers
 
 # Clone repository
-cd /srv/containers
-git clone https://github.com/mafn/SSHTunnel.git ssh-tunnel
+sudo git clone https://github.com/mafn/SSHTunnel.git /srv/containers/ssh-tunnel
 
 # Generate SSH host keys
 sudo ssh-keygen -t ed25519 -f /etc/ssh-tunnel/keys/ssh_host_ed25519_key -N ""
@@ -36,8 +34,8 @@ sudo touch /etc/ssh-tunnel/keys/authorized_keys
 sudo chmod 600 /etc/ssh-tunnel/keys/authorized_keys
 
 # Record the server's ED25519 host public key + fingerprint to transfer securely to the client
-cat /etc/ssh-tunnel/keys/ssh_host_ed25519_key.pub
-ssh-keygen -lf /etc/ssh-tunnel/keys/ssh_host_ed25519_key.pub
+sudo cat /etc/ssh-tunnel/keys/ssh_host_ed25519_key.pub
+sudo ssh-keygen -lf /etc/ssh-tunnel/keys/ssh_host_ed25519_key.pub
 
 # Create environment file
 sudo tee /etc/ssh-tunnel/server.env > /dev/null <<EOF
@@ -71,12 +69,10 @@ sudo systemctl daemon-reload
 
 ```bash
 # Setup directories
-sudo mkdir -p /etc/ssh-tunnel/client-keys
-sudo mkdir -p /srv/containers/ssh-tunnel
+sudo mkdir -p /etc/ssh-tunnel/client-keys /srv/containers
 
 # Clone repository (if not already done)
-cd /srv/containers
-git clone https://github.com/mafn/SSHTunnel.git ssh-tunnel
+sudo git clone https://github.com/mafn/SSHTunnel.git /srv/containers/ssh-tunnel
 
 # Generate client SSH key (ED25519; RSA is only used as a fallback if id_ed25519 is absent)
 sudo ssh-keygen -t ed25519 -f /etc/ssh-tunnel/client-keys/id_ed25519 -N ""
@@ -84,13 +80,13 @@ sudo chmod 600 /etc/ssh-tunnel/client-keys/id_ed25519
 sudo chmod 644 /etc/ssh-tunnel/client-keys/id_ed25519.pub
 
 # Display client public key to copy to the server in Step 3
-cat /etc/ssh-tunnel/client-keys/id_ed25519.pub
+sudo cat /etc/ssh-tunnel/client-keys/id_ed25519.pub
 
 # Add the server's authenticated ED25519 host public key from Step 1 to known_hosts.
 # Transfer /etc/ssh-tunnel/keys/ssh_host_ed25519_key.pub over a trusted channel (or verify
 # its fingerprint via `ssh-keygen -lf` out-of-band) rather than trusting unverified ssh-keyscan.
 echo "[your-server.example.com]:2222 <paste-contents-of-server-ssh_host_ed25519_key.pub>" \
-  | sudo tee /etc/ssh-tunnel/client-keys/known_hosts
+  | sudo tee /etc/ssh-tunnel/client-keys/known_hosts > /dev/null
 sudo chmod 644 /etc/ssh-tunnel/client-keys/known_hosts
 
 # Client container runs as dedicated non-root UID/GID 65532:65532 (chosen to avoid
@@ -145,7 +141,7 @@ curl -sSI http://127.0.0.1:8080/
 
 ## Verify Images Before Deployment
 
-See **[SECURITY.md](SECURITY.md)** for Cosign v3 signature, SLSA provenance, per-architecture SPDX SBOM verification commands, digest-pinned Quadlet units, and Podman `policy.json` enforcement.
+See **[SECURITY.md](SECURITY.md)** for Cosign v3 signature, SLSA provenance, per-architecture SPDX SBOM verification commands, and digest-pinned Quadlet deployment instructions.
 
 ## NGINX (Server)
 
@@ -165,7 +161,7 @@ sudo systemctl reload nginx
 
 ## Updates
 
-The example Quadlet units include `AutoUpdate=registry` for `podman-auto-update.timer`. For verified/immutable deployments, pin `Image=...@sha256:...` after checking signatures and attestations as documented in **[SECURITY.md](SECURITY.md)**.
+The example Quadlet units include `AutoUpdate=registry` for `podman-auto-update.timer`. For verified/immutable deployments, verify signatures and attestations first and pin `Image=...@sha256:...` as documented in **[SECURITY.md](SECURITY.md)**.
 
 ## Logs
 
