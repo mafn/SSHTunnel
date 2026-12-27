@@ -14,7 +14,8 @@ git clone https://github.com/mafn/SSHTunnel.git ssh-tunnel
 # Generate SSH host keys
 sudo ssh-keygen -t ed25519 -f /etc/ssh-tunnel/keys/ssh_host_ed25519_key -N ""
 sudo ssh-keygen -t rsa -b 4096 -f /etc/ssh-tunnel/keys/ssh_host_rsa_key -N ""
-sudo chmod 600 /etc/ssh-tunnel/keys/*
+sudo chmod 600 /etc/ssh-tunnel/keys/ssh_host_*_key
+sudo chmod 644 /etc/ssh-tunnel/keys/ssh_host_*_key.pub
 sudo chmod 700 /etc/ssh-tunnel/keys
 
 # Create environment file
@@ -24,10 +25,16 @@ FORWARDED_PORT=8080
 TZ=UTC
 EOF
 
-# Install systemd service
-sudo cp /srv/containers/ssh-tunnel/server/ssh-tunnel-server.service /etc/systemd/system/
+# Option A: Install Podman Quadlet (Podman 5.x, recommended)
+sudo mkdir -p /etc/containers/systemd
+sudo cp /srv/containers/ssh-tunnel/server/ssh-tunnel-server.container /etc/containers/systemd/
 sudo systemctl daemon-reload
-sudo systemctl enable --now ssh-tunnel-server
+sudo systemctl enable --now ssh-tunnel-server.service
+
+# Option B: Install systemd service (Podman 4.9.x)
+# sudo cp /srv/containers/ssh-tunnel/server/ssh-tunnel-server.service /etc/systemd/system/
+# sudo systemctl daemon-reload
+# sudo systemctl enable --now ssh-tunnel-server
 
 # Firewall
 sudo firewall-cmd --permanent --add-port=2222/tcp
@@ -47,8 +54,8 @@ git clone https://github.com/mafn/SSHTunnel.git ssh-tunnel
 
 # Generate client SSH keys
 sudo ssh-keygen -t ed25519 -f /etc/ssh-tunnel/client-keys/id_ed25519 -N ""
-sudo chmod 600 /etc/ssh-tunnel/client-keys/*
-sudo chmod 700 /etc/ssh-tunnel/client-keys
+sudo chmod 600 /etc/ssh-tunnel/client-keys/id_ed25519
+sudo chmod 644 /etc/ssh-tunnel/client-keys/id_ed25519.pub
 
 # Copy public key to server's /etc/ssh-tunnel/keys/authorized_keys
 cat /etc/ssh-tunnel/client-keys/id_ed25519.pub
@@ -56,6 +63,10 @@ cat /etc/ssh-tunnel/client-keys/id_ed25519.pub
 # Get server's host key and add to known_hosts
 ssh-keyscan -p 2222 your-server.example.com | sudo tee /etc/ssh-tunnel/client-keys/known_hosts
 sudo chmod 644 /etc/ssh-tunnel/client-keys/known_hosts
+
+# Client container runs as non-root UID/GID 1000:1000
+sudo chown -R 1000:1000 /etc/ssh-tunnel/client-keys
+sudo chmod 700 /etc/ssh-tunnel/client-keys
 
 # Create environment file
 sudo tee /etc/ssh-tunnel/client.env > /dev/null <<EOF
@@ -75,6 +86,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ssh-tunnel-client.service
 ```
 
+## Verify Images Before Deployment
+
+See **[SECURITY.md](SECURITY.md)** for Cosign v3 signature, SLSA provenance, and SPDX SBOM verification commands.
+
 ## NGINX (Server)
 
 See `examples/nginx/` for full configuration.
@@ -93,7 +108,7 @@ sudo systemctl reload nginx
 
 ## Updates
 
-Auto-updates enabled via `podman-auto-update.timer`:
+Auto-updates are enabled via `podman-auto-update.timer` (`AutoUpdate=registry` in the Quadlet units).
 
 ## Logs
 

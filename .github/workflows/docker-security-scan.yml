@@ -3,96 +3,103 @@ name: Docker Security Scan
 on:
   pull_request:
     paths:
-      - 'server/Dockerfile'
-      - 'client/Dockerfile'
+      - 'server/**'
+      - 'client/**'
       - '.github/workflows/docker-security-scan.yml'
   push:
     branches:
       - main
     paths:
-      - 'server/Dockerfile'
-      - 'client/Dockerfile'
+      - 'server/**'
+      - 'client/**'
+      - '.github/workflows/docker-security-scan.yml'
   schedule:
-    # Run security scan weekly
+    # Scan published GHCR images weekly for new OS/OpenSSH CVEs
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
-# NOTE: Uploading SARIF to GitHub requires the workflow to have the
-# 'security-events: write' (or read) permission. Runs from forked PRs
-# use a read-only token and cannot access the CodeQL API, so SARIF
-# uploads will fail in that case. The top-level permissions below
-# ensure the upload step can run for non-fork runs.
-permissions:
-  contents: read
-  security-events: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
 
 jobs:
-  scan-server:
-    name: Scan Server Image
+  scan:
+    name: Scan Image (${{ matrix.target }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - server
+          - client
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Build server image
-        run: |
-          cd server
-          docker build -t ssh-tunnel-server:test .
-
-      - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          image-ref: 'ssh-tunnel-server:test'
+          persist-credentials: false
+
+      - name: Resolve scan target
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_NAME: ${{ github.repository }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            repo_lower=$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
+            printf 'image_ref=%s/%s/%s:latest\n' "$REGISTRY" "$repo_lower" "$TARGET" >> "$GITHUB_OUTPUT"
+            printf 'build_local=false\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'image_ref=ssh-tunnel-%s:test\n' "$TARGET" >> "$GITHUB_OUTPUT"
+            printf 'build_local=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build local image for PR/push scan
+        if: steps.target.outputs.build_local == 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE_REF: ${{ steps.target.outputs.image_ref }}
+        run: |
+          docker build -t "$IMAGE_REF" "./$TARGET"
+
+      - name: Log in to GitHub Container Registry for scheduled scan
+        if: steps.target.outputs.build_local == 'false'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Trivy vulnerability scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.target.outputs.image_ref }}
           format: 'sarif'
-          output: 'trivy-server-results.sarif'
+          output: 'trivy-${{ matrix.target }}-results.sarif'
           severity: 'CRITICAL,HIGH'
 
       - name: Upload Trivy results to GitHub Security
-        uses: github/codeql-action/upload-sarif@v4
-        if: always()
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
-          sarif_file: 'trivy-server-results.sarif'
-          category: 'server-image'
+          sarif_file: 'trivy-${{ matrix.target }}-results.sarif'
+          category: '${{ matrix.target }}-image'
 
-      - name: Run Trivy vulnerability scanner (table output)
-        uses: aquasecurity/trivy-action@master
+      - name: Enforce Trivy vulnerability gate (fixable CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: 'ssh-tunnel-server:test'
+          image-ref: ${{ steps.target.outputs.image_ref }}
           format: 'table'
           exit-code: '1'
-          severity: 'CRITICAL,HIGH'
-
-  scan-client:
-    name: Scan Client Image
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Build client image
-        run: |
-          cd client
-          docker build -t ssh-tunnel-client:test .
-
-      - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: 'ssh-tunnel-client:test'
-          format: 'sarif'
-          output: 'trivy-client-results.sarif'
-          severity: 'CRITICAL,HIGH'
-
-      - name: Upload Trivy results to GitHub Security
-        uses: github/codeql-action/upload-sarif@v4
-        if: always()
-        with:
-          sarif_file: 'trivy-client-results.sarif'
-          category: 'client-image'
-
-      - name: Run Trivy vulnerability scanner (table output)
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: 'ssh-tunnel-client:test'
-          format: 'table'
-          exit-code: '1'
+          ignore-unfixed: true
           severity: 'CRITICAL,HIGH'

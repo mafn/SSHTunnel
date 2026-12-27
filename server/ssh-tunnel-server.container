@@ -24,9 +24,13 @@ SecurityLabelDisable=false
 NoNewPrivileges=true
 DropCapability=ALL
 AddCapability=SETUID SETGID CHOWN DAC_OVERRIDE SYS_CHROOT
+ReadOnly=true
 
-# Tmpfs (sshd needs /var/run writable, so no read-only filesystem)
+# Tmpfs mounts (required for read-only filesystem)
 Tmpfs=/tmp:size=100m,noexec,nosuid,nodev
+Tmpfs=/run:size=10m,noexec,nosuid,nodev
+Tmpfs=/etc/ssh:size=10m,noexec,nosuid,nodev
+Tmpfs=/home/tunnel/.ssh:size=10m,noexec,nosuid,nodev
 
 [Service]
 Restart=always

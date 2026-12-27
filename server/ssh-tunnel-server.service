@@ -36,7 +36,11 @@ ExecStart=/usr/bin/podman run \
   --cap-add CHOWN \
   --cap-add DAC_OVERRIDE \
   --cap-add SYS_CHROOT \
+  --read-only \
   --tmpfs /tmp:size=100m,noexec,nosuid,nodev \
+  --tmpfs /run:size=10m,noexec,nosuid,nodev \
+  --tmpfs /etc/ssh:size=10m,noexec,nosuid,nodev \
+  --tmpfs /home/tunnel/.ssh:size=10m,noexec,nosuid,nodev \
   ghcr.io/mafn/sshtunnel/server:latest
 
 [Install]
