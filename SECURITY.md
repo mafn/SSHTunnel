@@ -79,14 +79,14 @@ Using GitHub CLI (`gh`):
 ```bash
 gh attestation verify "oci://${IMAGE}@${ARCH_DIGEST}" \
   --repo mafn/SSHTunnel \
-  --predicate-type "https://spdx.dev/Document"
+  --predicate-type "https://spdx.dev/Document/v2.3"
 ```
 
 Or using Cosign v3:
 
 ```bash
 cosign verify-attestation \
-  --type "https://spdx.dev/Document" \
+  --type "https://spdx.dev/Document/v2.3" \
   --certificate-oidc-issuer "$OIDC_ISSUER" \
   --certificate-identity-regexp "$IDENTITY_RE" \
   "${IMAGE}@${ARCH_DIGEST}"

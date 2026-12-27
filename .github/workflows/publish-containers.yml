@@ -284,7 +284,7 @@ jobs:
 
           for arch_digest in "$AMD64_DIGEST" "$ARM64_DIGEST"; do
             retry cosign verify-attestation \
-              --type "https://spdx.dev/Document" \
+              --type "https://spdx.dev/Document/v2.3" \
               --certificate-oidc-issuer "$issuer" \
               --certificate-identity "$identity" \
               "${IMAGE_NAME}@${arch_digest}" >/dev/null
