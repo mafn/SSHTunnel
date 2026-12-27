@@ -14,7 +14,7 @@ on:
       - 'client/**'
       - '.github/workflows/docker-security-scan.yml'
   schedule:
-    # Scan published GHCR images weekly for new OS/OpenSSH CVEs
+    # Scan published GHCR multi-arch images weekly for new OS/OpenSSH CVEs
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
@@ -28,8 +28,9 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  scan:
-    name: Scan Image (${{ matrix.target }})
+  scan-pr-or-push:
+    name: Scan Local Build (${{ matrix.target }})
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -39,7 +40,6 @@ jobs:
           - client
     permissions:
       contents: read
-      packages: read
       security-events: write
 
     steps:
@@ -48,42 +48,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve scan target
-        id: target
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_NAME: ${{ github.repository }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            repo_lower=$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
-            printf 'image_ref=%s/%s/%s:latest\n' "$REGISTRY" "$repo_lower" "$TARGET" >> "$GITHUB_OUTPUT"
-            printf 'build_local=false\n' >> "$GITHUB_OUTPUT"
-          else
-            printf 'image_ref=ssh-tunnel-%s:test\n' "$TARGET" >> "$GITHUB_OUTPUT"
-            printf 'build_local=true\n' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build local image for PR/push scan
-        if: steps.target.outputs.build_local == 'true'
+      - name: Build local image
         env:
           TARGET: ${{ matrix.target }}
-          IMAGE_REF: ${{ steps.target.outputs.image_ref }}
         run: |
-          docker build -t "$IMAGE_REF" "./$TARGET"
-
-      - name: Log in to GitHub Container Registry for scheduled scan
-        if: steps.target.outputs.build_local == 'false'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          docker build -t "ssh-tunnel-${TARGET}:test" "./${TARGET}"
 
       - name: Run Trivy vulnerability scan (SARIF)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.target.outputs.image_ref }}
+          image-ref: 'ssh-tunnel-${{ matrix.target }}:test'
           format: 'sarif'
           output: 'trivy-${{ matrix.target }}-results.sarif'
           severity: 'CRITICAL,HIGH'
@@ -95,11 +69,74 @@ jobs:
           sarif_file: 'trivy-${{ matrix.target }}-results.sarif'
           category: '${{ matrix.target }}-image'
 
-      - name: Enforce Trivy vulnerability gate (fixable CRITICAL/HIGH)
+      - name: Enforce Trivy vulnerability gate (all CRITICAL/HIGH)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.target.outputs.image_ref }}
+          image-ref: 'ssh-tunnel-${{ matrix.target }}:test'
           format: 'table'
           exit-code: '1'
-          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+  scan-published:
+    name: Scan Published Image (${{ matrix.target }} / ${{ matrix.arch }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - server
+          - client
+        arch:
+          - amd64
+          - arm64
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+
+    steps:
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve published platform manifest digest
+        id: resolve
+        env:
+          REPO_NAME: ${{ github.repository }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          repo_lower=$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
+          image_name="${REGISTRY}/${repo_lower}/${TARGET}"
+          digest=$(oras manifest fetch "${image_name}:latest" | jq -er --arg arch "$ARCH" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+          printf 'image_ref=%s@%s\n' "$image_name" "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Run Trivy vulnerability scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.resolve.outputs.image_ref }}
+          format: 'sarif'
+          output: 'trivy-${{ matrix.target }}-${{ matrix.arch }}-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: always()
+        with:
+          sarif_file: 'trivy-${{ matrix.target }}-${{ matrix.arch }}-results.sarif'
+          category: '${{ matrix.target }}-${{ matrix.arch }}-image'
+
+      - name: Enforce Trivy vulnerability gate (all CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.resolve.outputs.image_ref }}
+          format: 'table'
+          exit-code: '1'
           severity: 'CRITICAL,HIGH'

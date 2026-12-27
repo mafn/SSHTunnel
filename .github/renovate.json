@@ -27,7 +27,7 @@
   },
   "packageRules": [
     {
-      "description": "Track Alpine v3.25 apk packages pinned with tilde constraints in Dockerfiles (update branch=v3.25 when bumping Alpine minor release)",
+      "description": "Track Alpine v3.25 apk packages pinned with tilde constraints in Dockerfiles (update branch=v3.25 together with Alpine minor upgrades)",
       "matchDatasources": [
         "apk"
       ],
@@ -46,14 +46,13 @@
       "automerge": true
     },
     {
-      "description": "Group and automerge non-major Docker base image and digest updates weekly",
+      "description": "Group and automerge Docker base image digest and patch updates weekly (minor Alpine bumps require manual review to sync the apk registry branch)",
       "matchDatasources": [
         "docker"
       ],
       "matchUpdateTypes": [
         "digest",
-        "patch",
-        "minor"
+        "patch"
       ],
       "groupName": "docker base images",
       "labels": [
@@ -65,6 +64,20 @@
         "before 4am on monday"
       ],
       "automerge": true
+    },
+    {
+      "description": "Require manual review on Docker minor updates so the Alpine apk registryUrls branch stays synchronized",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "automerge": false,
+      "labels": [
+        "dependencies",
+        "docker"
+      ]
     },
     {
       "description": "Group and automerge non-major SHA-pinned GitHub Actions updates monthly to minimize churn",

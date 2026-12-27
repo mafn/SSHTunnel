@@ -5,6 +5,8 @@ After=network.target
 Wants=network-online.target
 
 [Container]
+# Pin to an immutable digest after verifying signatures/attestations (see SECURITY.md),
+# or use :latest only if you accept unattended AutoUpdate=registry rollouts.
 Image=ghcr.io/mafn/sshtunnel/client:latest
 ContainerName=ssh-tunnel-client
 AutoUpdate=registry
@@ -12,13 +14,13 @@ AutoUpdate=registry
 # Environment file
 EnvironmentFile=/etc/ssh-tunnel/client.env
 
-# Volumes (host directory should be readable by UID 1000, e.g. chown -R 1000:1000)
+# Volumes (host directory must be readable by container UID/GID 65532:65532; see DEPLOY.md)
 Volume=/etc/ssh-tunnel/client-keys:/ssh-keys:ro
 
 # Network
 Network=bridge
 
-# Security (image runs as non-root UID 1000:1000)
+# Security (image runs as non-root UID 65532:65532)
 SecurityLabelDisable=false
 NoNewPrivileges=true
 DropCapability=ALL

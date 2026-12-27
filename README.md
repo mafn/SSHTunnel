@@ -2,13 +2,16 @@
 
 Reverse SSH tunnel to expose Home Assistant (behind NAT) to cloud services like AWS Lambda (Alexa) and Google Cloud (Google Home).
 
+> [!WARNING]
+> **Existing client deployments:** The client image now runs as non-root `UID/GID 65532:65532`. Before upgrading from earlier root-based images (especially if `AutoUpdate=registry` is enabled on `:latest`), follow the migration steps at the top of **[DEPLOY.md](DEPLOY.md)**.
+
 ## Features
 
-- ED25519 SSH keys (RSA-4096 fallback) with post-quantum hybrid KEX & AEAD-only ciphers
+- ED25519 SSH keys (RSA-4096 fallback when `id_ed25519` is absent) with post-quantum hybrid KEX & AEAD-only ciphers
 - Minimal, digest-pinned Podman/Docker containers on Alpine 3.25 (POSIX `sh`, no `bash`/`curl`)
-- Signed container images (Cosign v3 via GitHub OIDC) with signed SLSA provenance and SPDX SBOM attestations
+- Staged supply-chain publishing: per-arch Trivy gate → Cosign v3 GitHub OIDC signing → signed SLSA provenance & per-arch SPDX SBOM OCI Referrers → fail-closed verification → digest tag promotion
 - NGINX reverse proxy with cloud IP whitelisting
-- systemd and Podman Quadlet deployment options (read-only rootfs, minimal capabilities, non-root client)
+- systemd and Podman Quadlet deployment options (read-only rootfs, minimal capabilities, non-root `UID 65532` client)
 - Multi-arch: `linux/amd64`, `linux/arm64`
 
 ## Architecture
@@ -42,10 +45,10 @@ flowchart LR
 - Accepts reverse tunnel on port `2222` (`AllowTcpForwarding remote`, no SFTP/PTY/shell)
 - Forwards to Home Assistant via `localhost:8080`
 - NGINX reverse proxy with cloud IP whitelist
-- systemd service or Podman Quadlet
+- Podman Quadlet or systemd service
 
 ### Client (Raspberry Pi)
-- Minimal non-root SSH client container (`UID 1000:1000`, Alpine 3.25, digest-pinned, `ReadOnly=true`)
+- Minimal non-root SSH client container (`UID 65532:65532`, Alpine 3.25, digest-pinned, `ReadOnly=true`)
 - Auto-reconnect with `autossh`
 - Forwards local Home Assistant (port `8123`)
 - **Podman Quadlet** (Podman 5.x)
@@ -54,11 +57,11 @@ flowchart LR
 ## Quick Start
 
 ### Prerequisites
-- **Server**: Podman 4.9.4+, NGINX
+- **Server**: Podman 4.9.4+ (5.x for Quadlet), NGINX (1.25.1+ recommended)
 - **Client**: Podman 5.x
 - SSH keys (ED25519 preferred)
 
-See **[DEPLOY.md](DEPLOY.md)** for complete setup.
+See **[DEPLOY.md](DEPLOY.md)** for complete setup and upgrade instructions.
 
 ## Configuration
 
@@ -95,6 +98,11 @@ sudo journalctl -u ssh-tunnel-client -f
 sudo podman logs -f ssh-tunnel-client
 ```
 
+**End-to-end tunnel readiness** (on server; container `HEALTHCHECK` checks local `sshd`/`autossh` liveness):
+```bash
+curl -sSI http://127.0.0.1:8080/
+```
+
 **NGINX logs**:
 ```bash
 sudo tail -f /var/log/nginx/homeassistant_access.log
@@ -103,54 +111,43 @@ sudo tail -f /var/log/nginx/homeassistant_access.log
 ## Security & Supply Chain Verification
 
 **SSH**
-- ED25519 keys (RSA-4096 fallback), public key authentication only
+- ED25519 keys (RSA-4096 fallback only when `id_ed25519` is absent), public key authentication only
 - Post-quantum hybrid KEX (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) + Curve25519
 - AEAD-only ciphers (`chacha20-poly1305`, `aes256-gcm`, `aes128-gcm`) and EtM-only MACs
 - Reverse TCP forwarding only (`AllowTcpForwarding remote`), no SFTP, no PTY, `/sbin/nologin`
 
 **Containers & Supply Chain**
-- Read-only root filesystems, read-only key mounts, non-root client (`UID 1000:1000`), minimal capabilities
-- Cosign v3 keyless OIDC signatures + signed SLSA provenance & SPDX SBOM OCI Referrers
-- Automated digest/SHA/apk tracking via Renovate (`.github/renovate.json`) and weekly Trivy scans
+- Read-only root filesystems, read-only key mounts, non-root client (`UID 65532:65532`), minimal capabilities
+- Staged candidate digests scanned by Trivy (`linux/amd64` + `linux/arm64`), signed with Cosign v3 (GitHub OIDC), attested with SLSA provenance + per-architecture SPDX SBOMs, and verified fail-closed before tag promotion
+- Automated digest, SHA, and Alpine `apk` tracking via Renovate (`.github/renovate.json`) + weekly multi-arch Trivy scans
 
-Verify published images before deploying (see **[SECURITY.md](SECURITY.md)** for full details):
-
-```bash
-# Verify Cosign v3 image signature
-cosign verify \
-  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp "^https://github\.com/mafn/SSHTunnel/\.github/workflows/publish-containers\.yml@refs/(heads/main|tags/v.*)$" \
-  ghcr.io/mafn/sshtunnel/server:latest
-
-# Verify signed SLSA provenance and SPDX SBOM attestations
-gh attestation verify oci://ghcr.io/mafn/sshtunnel/server:latest --repo mafn/SSHTunnel
-gh attestation verify oci://ghcr.io/mafn/sshtunnel/server:latest --repo mafn/SSHTunnel --predicate-type "https://spdx.dev/Document"
-```
+See **[SECURITY.md](SECURITY.md)** for full digest-based Cosign v3 and `gh attestation verify` commands (for both `amd64` and `arm64`) as well as digest-pinned deployment and Podman signature policy configuration.
 
 ## Documentation
 
-- **[DEPLOY.md](DEPLOY.md)** - Deployment guide
+- **[DEPLOY.md](DEPLOY.md)** - Deployment and upgrade guide
 - **[SECURITY.md](SECURITY.md)** - Security policy and image verification
 - **[examples/nginx/](examples/nginx/)** - NGINX configuration
 
 ## Development
 
-### Building Images
+### Building & Testing Locally
 
 ```bash
-# Server
+# Build images
 podman build -t ssh-tunnel-server:latest ./server
-
-# Client
 podman build -t ssh-tunnel-client:latest ./client
+
+# Run end-to-end hardened reverse tunnel tests (requires Docker)
+bash ./tests/e2e-tunnel.sh
 ```
 
 ### GitHub Actions
 
-Container images are automatically built, signed (Cosign v3), attested (SLSA provenance + SPDX SBOM), and published to GitHub Container Registry on:
+Container images are tested (`build-check` + `e2e-test`), scanned across both architectures, signed (Cosign v3), attested (SLSA provenance + per-arch SPDX SBOMs), verified fail-closed, and promoted to GitHub Container Registry on:
 - Push to `main` branch
 - Tags matching `v*` (releases)
-- Manual workflow dispatch
+- Manual workflow dispatch on `main`
 
 Pull images:
 ```bash

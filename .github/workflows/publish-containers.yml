@@ -21,8 +21,63 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  build-and-publish:
-    name: Build & Publish (${{ matrix.target }})
+  build-check:
+    name: Build Check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - server
+          - client
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build multi-arch image (validation only)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha,scope=${{ matrix.target }}
+          provenance: false
+          sbom: false
+
+  e2e-test:
+    name: E2E Reverse Tunnel Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run hardened E2E reverse tunnel tests
+        run: bash ./tests/e2e-tunnel.sh
+
+  publish:
+    name: Publish & Attest (${{ matrix.target }})
+    needs:
+      - build-check
+      - e2e-test
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -48,8 +103,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -68,71 +125,195 @@ jobs:
       - name: Extract image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
           images: ${{ steps.image.outputs.name }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push image
+      - name: Build and push candidate image by digest only (no tags promoted yet)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
-          # Disable unsigned BuildKit attestations; we attach signed Sigstore
-          # provenance and SBOM OCI referrer attestations below.
+          # Unsigned BuildKit attestations are disabled; signed Cosign v3 + Sigstore
+          # provenance and per-architecture SPDX SBOM attestations are attached below.
           provenance: false
           sbom: false
 
-      - name: Install Cosign v3
-        if: github.event_name != 'pull_request'
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign container image with Cosign v3 (GitHub OIDC)
-        if: github.event_name != 'pull_request'
+      - name: Resolve per-architecture manifest digests
+        id: digests
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          cosign sign --yes --recursive "${IMAGE_NAME}@${IMAGE_DIGEST}"
+          index_json=$(oras manifest fetch "${IMAGE_NAME}@${INDEX_DIGEST}")
+          amd64_digest=$(printf '%s' "$index_json" | jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest')
+          arm64_digest=$(printf '%s' "$index_json" | jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest')
+          {
+            printf 'index=%s\n' "$INDEX_DIGEST"
+            printf 'amd64=%s\n' "$amd64_digest"
+            printf 'arm64=%s\n' "$arm64_digest"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Generate SPDX SBOM
-        if: github.event_name != 'pull_request'
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Vulnerability gate - Trivy scan linux/amd64 candidate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
-          registry-username: ${{ github.actor }}
-          registry-password: ${{ secrets.GITHUB_TOKEN }}
-          format: spdx-json
-          output-file: sbom-${{ matrix.target }}.spdx.json
-          artifact-name: sbom-${{ matrix.target }}.spdx.json
-          upload-release-assets: false
+          image-ref: ${{ steps.image.outputs.name }}@${{ steps.digests.outputs.amd64 }}
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
 
-      - name: Attest SLSA build provenance (GitHub OIDC + OCI Referrer)
-        if: github.event_name != 'pull_request'
+      - name: Vulnerability gate - Trivy scan linux/arm64 candidate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.name }}@${{ steps.digests.outputs.arm64 }}
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Install Cosign v3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign candidate index and platform manifests with Cosign v3 (GitHub OIDC)
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          INDEX_DIGEST: ${{ steps.digests.outputs.index }}
+        run: |
+          cosign sign --yes --recursive "${IMAGE_NAME}@${INDEX_DIGEST}"
+
+      - name: Attest SLSA build provenance for multi-arch index
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.image.outputs.name }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.digests.outputs.index }}
           push-to-registry: true
+          create-storage-record: false
 
-      - name: Attest SPDX SBOM (GitHub OIDC + OCI Referrer)
-        if: github.event_name != 'pull_request'
+      - name: Generate SPDX SBOM (linux/amd64)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.image.outputs.name }}@${{ steps.digests.outputs.amd64 }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.target }}-amd64.spdx.json
+          artifact-name: sbom-${{ matrix.target }}-amd64.spdx.json
+          upload-release-assets: false
+
+      - name: Attest SPDX SBOM (linux/amd64)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ steps.image.outputs.name }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          sbom-path: sbom-${{ matrix.target }}.spdx.json
+          subject-digest: ${{ steps.digests.outputs.amd64 }}
+          sbom-path: sbom-${{ matrix.target }}-amd64.spdx.json
           push-to-registry: true
+          create-storage-record: false
+
+      - name: Generate SPDX SBOM (linux/arm64)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.image.outputs.name }}@${{ steps.digests.outputs.arm64 }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.target }}-arm64.spdx.json
+          artifact-name: sbom-${{ matrix.target }}-arm64.spdx.json
+          upload-release-assets: false
+
+      - name: Attest SPDX SBOM (linux/arm64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.digests.outputs.arm64 }}
+          sbom-path: sbom-${{ matrix.target }}-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Verify signatures and attestations before tag promotion
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          INDEX_DIGEST: ${{ steps.digests.outputs.index }}
+          AMD64_DIGEST: ${{ steps.digests.outputs.amd64 }}
+          ARM64_DIGEST: ${{ steps.digests.outputs.arm64 }}
+          REPO_FULL: ${{ github.repository }}
+          REF_FULL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          issuer="https://token.actions.githubusercontent.com"
+          identity="https://github.com/${REPO_FULL}/.github/workflows/publish-containers.yml@${REF_FULL}"
+
+          retry() {
+            local attempt=1
+            local max_attempts=5
+            local delay=3
+            until "$@"; do
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return 1
+              fi
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          for digest in "$INDEX_DIGEST" "$AMD64_DIGEST" "$ARM64_DIGEST"; do
+            retry cosign verify \
+              --certificate-oidc-issuer "$issuer" \
+              --certificate-identity "$identity" \
+              "${IMAGE_NAME}@${digest}" >/dev/null
+          done
+
+          retry cosign verify-attestation \
+            --type "https://slsa.dev/provenance/v1" \
+            --certificate-oidc-issuer "$issuer" \
+            --certificate-identity "$identity" \
+            "${IMAGE_NAME}@${INDEX_DIGEST}" >/dev/null
+
+          for arch_digest in "$AMD64_DIGEST" "$ARM64_DIGEST"; do
+            retry cosign verify-attestation \
+              --type "https://spdx.dev/Document" \
+              --certificate-oidc-issuer "$issuer" \
+              --certificate-identity "$identity" \
+              "${IMAGE_NAME}@${arch_digest}" >/dev/null
+          done
+
+      - name: Promote verified candidate digest to production tags
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          INDEX_DIGEST: ${{ steps.digests.outputs.index }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          tag_names=()
+          while IFS= read -r full_ref; do
+            [ -n "$full_ref" ] || continue
+            tag_names+=("${full_ref##*:}")
+          done <<< "$TAGS"
+
+          if [ "${#tag_names[@]}" -eq 0 ]; then
+            echo "ERROR: No target tags resolved from metadata-action" >&2
+            exit 1
+          fi
+
+          oras tag "${IMAGE_NAME}@${INDEX_DIGEST}" "${tag_names[@]}"
+
+          for tag in "${tag_names[@]}"; do
+            resolved=$(oras resolve "${IMAGE_NAME}:${tag}")
+            if [ "$resolved" != "$INDEX_DIGEST" ]; then
+              echo "ERROR: Promoted tag ${IMAGE_NAME}:${tag} resolved to ${resolved}, expected ${INDEX_DIGEST}" >&2
+              exit 1
+            fi
+          done
